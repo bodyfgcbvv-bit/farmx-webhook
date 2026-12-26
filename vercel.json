@@ -1,0 +1,6 @@
+{
+  "version": 2,
+  "routes": [
+    { "src": "/farmx-webhook", "dest": "/api/farmx_webhook.py" }
+  ]
+}
