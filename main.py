@@ -1,183 +1,129 @@
-import json
+from datetime import datetime, timezone, timedelta
+import html
 import os
-from pathlib import Path
+import re
+from fastapi import FastAPI, Request
 import requests
-from flask import Flask, jsonify, request
 
-app = Flask(__name__)
+app = FastAPI()
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-CHAT_ID = os.environ.get("CHAT_ID", "-1006058276183")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+CHANNEL_CHAT_ID = os.getenv("CHAT_ID", "@kayasnabdullah").strip()
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/kayasnabdullah").strip()
+BOT_URL = os.getenv("BOT_URL", "https://t.me/kayanabdullah107i_k_8_bot").strip()
+TIKTOK_URL = os.getenv("TIKTOK_URL", "https://www.tiktok.com/@7i_k_4").strip()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
-DATA_DIR = Path("/tmp/farmx_state")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-STATE_FILE = DATA_DIR / "state.json"
-NUMBERS_FILE = Path(__file__).with_name("numbers_germany_fb02.json")
-
-
-def _normalize_number(num):
-    return str(num or "").replace(" ", "").strip()
+API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 
-def _load_pool():
-    if not NUMBERS_FILE.exists():
-        return []
-    data = json.loads(NUMBERS_FILE.read_text(encoding="utf-8"))
-    nums = data.get("numbers", []) if isinstance(data, dict) else []
-    out = []
-    seen = set()
-    for n in nums:
-        clean = _normalize_number(n)
-        if clean and clean not in seen:
-            seen.add(clean)
-            out.append(clean)
-    return out
+def now_cairo_str() -> str:
+    cairo_tz = timezone(timedelta(hours=2))
+    return datetime.now(cairo_tz).strftime("%Y-%m-%d %I:%M %p")
 
 
-def _load_state():
-    pool = _load_pool()
-    if STATE_FILE.exists():
-        try:
-            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            state = {}
-    else:
-        state = {}
-
-    state.setdefault("available", pool.copy())
-    state.setdefault("assigned", {})       # number -> user_id
-    state.setdefault("user_numbers", {})   # str(user_id) -> [numbers]
-    state.setdefault("seen_messages", [])  # list of message_id
-    state.setdefault("otps_by_num", {})    # number -> [last otps]
-
-    known = set(_normalize_number(n) for n in state["available"]) | set(
-        _normalize_number(n) for n in state["assigned"].keys()
-    )
-    for num in pool:
-        if num not in known:
-            state["available"].append(num)
-    return state
+def mask_phone_first3_last1(num: str) -> str:
+    clean = re.sub(r"\s+", "", str(num or "")).strip()
+    if not clean:
+        return "غير محدد"
+    has_plus = clean.startswith("+")
+    digits = re.sub(r"\D", "", clean)
+    if len(digits) <= 4:
+        return clean
+    masked = f"{digits[:3]}...{digits[-1]}"
+    return f"+{masked}" if has_plus else masked
 
 
-def _save_state(state):
-    state["seen_messages"] = state["seen_messages"][-2000:]
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+def extract_code(raw_code: str, text: str) -> str:
+    c = str(raw_code or "").strip()
+    if c:
+        return c
+    m = re.search(r"\b\d{4,8}\b", str(text or ""))
+    return m.group(0) if m else ""
 
 
-def _send_telegram(chat_id, text):
-    if not BOT_TOKEN or not chat_id:
-        return None
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    return requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=10)
+def clean_preview(text: str) -> str:
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    return (t[:140].rstrip() + "...") if len(t) > 140 else t
 
 
-@app.route("/", methods=["GET"])
+def channel_otp_keyboard(code: str) -> dict:
+    rows = []
+    if code:
+        rows.append([{"text": f"🔑 {code}", "copy_text": {"text": code}, "style": "primary"}])
+    rows.append([
+        {"text": "📣 Main Channel", "url": CHANNEL_URL, "style": "danger"},
+        {"text": "🤖 Number Bot", "url": BOT_URL, "style": "success"},
+    ])
+    rows.append([{"text": "🎬 متابعة تيك توك", "url": TIKTOK_URL, "style": "success"}])
+    return {"inline_keyboard": rows}
+
+
+def send_telegram_message(chat_id: str, text: str, reply_markup: dict | None = None):
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    r = requests.post(f"{API_URL}/sendMessage", json=payload, timeout=10)
+    if r.ok:
+        return r.json()
+    # Fallback without style/copy_text if older client rejects it
+    if reply_markup:
+        fallback_rows = []
+        for row in reply_markup.get("inline_keyboard", []):
+            new_row = []
+            for btn in row:
+                b = {"text": btn["text"]}
+                if "url" in btn:
+                    b["url"] = btn["url"]
+                elif "copy_text" in btn:
+                    b["callback_data"] = f"otp:{btn['copy_text']['text'][:32]}"
+                new_row.append(b)
+            fallback_rows.append(new_row)
+        payload["reply_markup"] = {"inline_keyboard": fallback_rows}
+        r = requests.post(f"{API_URL}/sendMessage", json=payload, timeout=10)
+    return r.json() if r.content else {}
+
+
+@app.get("/")
 def health():
-    return jsonify({"status": "ok"}), 200
+    return {"status": "ok"}
 
 
-@app.route("/farmx-webhook", methods=["POST"])
-def farmx_webhook():
-    data = request.get_json(silent=True) or request.form.to_dict() or {"raw": request.get_data(as_text=True)}
-    if not BOT_TOKEN:
-        return jsonify({"error": "BOT_TOKEN is missing"}), 500
+@app.post("/farmx-webhook")
+async def farmx_webhook(request: Request):
+    if WEBHOOK_SECRET:
+        auth = request.headers.get("Authorization", "")
+        if auth != f"Bearer {WEBHOOK_SECRET}":
+            return {"ok": False, "error": "unauthorized"}
 
-    state = _load_state()
-    msg_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
-    if msg_id and msg_id in state["seen_messages"]:
-        return jsonify({"status": "duplicate_ignored"}), 200
-    if msg_id:
-        state["seen_messages"].append(msg_id)
+    data = await request.json()
+    number = str(data.get("number") or "")
+    sender = str(data.get("sender") or "FarmX")
+    text = str(data.get("text") or data.get("message") or "")
+    code = extract_code(data.get("code"), text)
+    digits_len = len(re.sub(r"\D", "", code)) if code else 0
 
-    number = _normalize_number(data.get("number")) if isinstance(data, dict) else ""
-    sender = str(data.get("sender") or "FarmX") if isinstance(data, dict) else "FarmX"
-    code = str(data.get("code") or "") if isinstance(data, dict) else ""
-    body_text = str(data.get("text") or "") if isinstance(data, dict) else ""
+    masked_num = mask_phone_first3_last1(number)
+    now_str = now_cairo_str()
+    code_display = code if code else "-"
+    code_type = f"{digits_len}-Digit" if digits_len else "SMS"
 
-    # الحفاظ على إرسال البيانات للقناة القديمة + تنسيق أوضح عند وجود OTP
-    if isinstance(data, dict) and (number or code or body_text):
-        text = (
-            f"FarmX Webhook\n"
-            f"الرقم: {number or 'غير محدد'}\n"
-            f"المرسل: {sender}\n"
-            f"الكود: {code or '-'}\n"
-            f"النص: {body_text}\n"
-            f"Data: {data}"
-        )
-    else:
-        text = f"FarmX Webhook\n{data}"
+    card = (
+        "✨ <b>OTP Received</b> ✨\n"
+        f"⏰ <b>Time:</b> <code>{now_str}</code>\n"
+        f"📞 <b>Number:</b> <code>{html.escape(masked_num)}</code>\n"
+        f"⚙️ <b>Service:</b> <b>{html.escape(sender)}</b>\n"
+        f"📌 <b>Code Type:</b> <b>{code_type}</b>\n"
+        f"🗣️ <b>Language:</b> <b>English</b>\n"
+        f"🔑 <b>OTP Code:</b> <code>{html.escape(code_display)}</code>\n"
+        f"<blockquote>{html.escape(clean_preview(text))}</blockquote>"
+    )
 
-    resp = _send_telegram(CHAT_ID, text)
-    telegram_status = resp.status_code if resp is not None else 500
+    if BOT_TOKEN and CHANNEL_CHAT_ID:
+        send_telegram_message(CHANNEL_CHAT_ID, card, channel_otp_keyboard(code))
 
-    # إرسال الكود للمستخدم المخصص له الرقم إن وُجد
-    owner_id = state["assigned"].get(number)
-    if owner_id:
-        _send_telegram(owner_id, text)
-
-    if number:
-        state["otps_by_num"].setdefault(number, []).append(
-            {"code": code, "sender": sender, "text": body_text, "message_id": msg_id}
-        )
-        state["otps_by_num"][number] = state["otps_by_num"][number][-20:]
-
-    _save_state(state)
-    return jsonify({"telegram_status": telegram_status}), 200
-
-
-@app.route("/telegram-bot", methods=["POST"])
-def telegram_bot():
-    update = request.get_json(silent=True) or {}
-    msg = update.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
-    user_id = (msg.get("from") or {}).get("id")
-    raw_text = (msg.get("text") or "").strip()
-    cmd = raw_text.split()[0] if raw_text else ""
-
-    if not chat_id or not user_id or not BOT_TOKEN:
-        return jsonify({"ok": True}), 200
-
-    state = _load_state()
-    uid_str = str(user_id)
-
-    if cmd == "/start":
-        _send_telegram(
-            chat_id,
-            "أهلاً بك 👋\n"
-            "/get_number — سحب رقم Germany FB 02\n"
-            "/my_numbers — عرض أرقامك النشطة\n"
-            "/release — تحرير أرقامك الحالية",
-        )
-    elif cmd == "/get_number":
-        user_nums = state["user_numbers"].get(uid_str, [])
-        if len(user_nums) >= 3:
-            _send_telegram(chat_id, "لديك بالفعل 3 أرقام نشطة. استخدم /release لتحريرها أولاً.")
-        elif not state["available"]:
-            _send_telegram(chat_id, "لا توجد أرقام متاحة حالياً في المخزون.")
-        else:
-            num = state["available"].pop(0)
-            state["assigned"][num] = user_id
-            state["user_numbers"].setdefault(uid_str, []).append(num)
-            _save_state(state)
-            _send_telegram(chat_id, f"✅ تم إسناد الرقم لك:\n{num} (Germany FB 02)")
-    elif cmd == "/my_numbers":
-        nums = state["user_numbers"].get(uid_str, [])
-        if not nums:
-            _send_telegram(chat_id, "لا تملك أرقاماً نشطة حالياً.")
-        else:
-            _send_telegram(chat_id, "📱 أرقامك:\n" + "\n".join(f"• {n}" for n in nums))
-    elif cmd == "/release":
-        nums = state["user_numbers"].pop(uid_str, [])
-        for n in nums:
-            state["assigned"].pop(n, None)
-            if n not in state["available"]:
-                state["available"].append(n)
-        _save_state(state)
-        _send_telegram(chat_id, f"♻️ تم تحرير {len(nums)} رقم.")
-
-    return jsonify({"ok": True}), 200
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    return {"ok": True}
