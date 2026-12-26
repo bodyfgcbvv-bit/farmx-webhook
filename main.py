@@ -1,164 +1,128 @@
-from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler
 import html
 import json
 import os
 import re
-import urllib.request
+import requests
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHANNEL_CHAT_ID = os.getenv("CHAT_ID", "@kayasnabdullah").strip()
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/kayasnabdullah").strip()
-BOT_URL = os.getenv("BOT_URL", "https://t.me/kayanabdullah107i_k_8_bot").strip()
-TIKTOK_URL = os.getenv("TIKTOK_URL", "https://www.tiktok.com/@7i_k_4").strip()
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+FARMX_WEBHOOK_AUTH = os.environ.get("FARMX_WEBHOOK_AUTH", "").strip()
+ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "8077349547").strip()
+CHANNEL_CHAT_ID = os.environ.get("CHANNEL_CHAT_ID", "-1006058276183").strip()
 
-
-def now_cairo_str() -> str:
-    cairo_tz = timezone(timedelta(hours=2))
-    return datetime.now(cairo_tz).strftime("%Y-%m-%d %I:%M %p")
+UPSTASH_REDIS_REST_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UPSTASH_REDIS_REST_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
+OTP_REWARD = float(os.environ.get("OTP_REWARD", "0.004"))
 
 
-def mask_phone_first3_last1(num: str) -> str:
-    clean = re.sub(r"\s+", "", str(num or "")).strip()
-    if not clean:
-        return "غير محدد"
-    has_plus = clean.startswith("+")
-    digits = re.sub(r"\D", "", clean)
-    if len(digits) <= 4:
-        return clean
-    masked = f"{digits[:3]}...{digits[-1]}"
-    return f"+{masked}" if has_plus else masked
+def normalize_phone(num: str) -> str:
+    return re.sub(r"\s+", "", str(num or "")).strip()
 
 
-def extract_code(raw_code: str, text: str) -> str:
-    c = str(raw_code or "").strip()
-    if c:
-        return c
-    m = re.search(r"\b\d{4,8}\b", str(text or ""))
-    return m.group(0) if m else ""
-
-
-def clean_preview(text: str) -> str:
-    t = re.sub(r"\s+", " ", str(text or "")).strip()
-    return (t[:140].rstrip() + "...") if len(t) > 140 else t
-
-
-def channel_otp_keyboard(code: str) -> dict:
-    rows = []
-    if code:
-        rows.append([{"text": f"🔑 {code}", "copy_text": {"text": code}, "style": "primary"}])
-    rows.append([
-        {"text": "📣 Main Channel", "url": CHANNEL_URL, "style": "danger"},
-        {"text": "🤖 Number Bot", "url": BOT_URL, "style": "success"},
-    ])
-    rows.append([{"text": "🎬 متابعة تيك توك", "url": TIKTOK_URL, "style": "success"}])
-    return {"inline_keyboard": rows}
-
-
-def post_telegram(method: str, payload: dict) -> None:
-    if not BOT_TOKEN:
-        return
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+def redis_cmd(cmd: list):
+    if not UPSTASH_REDIS_REST_URL or not UPSTASH_REDIS_REST_TOKEN:
+        return None
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            resp.read()
+        r = requests.post(
+            UPSTASH_REDIS_REST_URL,
+            headers={"Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}"},
+            json=cmd,
+            timeout=2.5,
+        )
+        return r.json().get("result") if r.ok else None
     except Exception:
-        if "reply_markup" in payload:
-            fallback_rows = []
-            for row in payload["reply_markup"].get("inline_keyboard", []):
-                new_row = []
-                for btn in row:
-                    b = {"text": btn["text"]}
-                    if "url" in btn:
-                        b["url"] = btn["url"]
-                    elif "copy_text" in btn:
-                        b["callback_data"] = f"otp:{btn['copy_text']['text'][:32]}"
-                    new_row.append(b)
-                fallback_rows.append(new_row)
-            fallback_payload = dict(payload)
-            fallback_payload["reply_markup"] = {"inline_keyboard": fallback_rows}
-            req2 = urllib.request.Request(
-                url,
-                data=json.dumps(fallback_payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
+        return None
+
+
+def send_tg(chat_id: str, text: str, code: str = ""):
+    if not BOT_TOKEN or not chat_id:
+        return
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if code:
+        payload["reply_markup"] = {
+            "inline_keyboard": [
+                [{"text": f"🔑 {code}", "copy_text": {"text": code}}]
+            ]
+        }
+    try:
+        res = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json=payload,
+            timeout=3,
+        )
+        if not res.ok and code:
+            payload["reply_markup"] = {
+                "inline_keyboard": [[{"text": f"🔑 {code}", "callback_data": f"otp:{code[:20]}"}]]
+            }
+            requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json=payload,
+                timeout=3,
             )
-            try:
-                with urllib.request.urlopen(req2, timeout=10) as resp2:
-                    resp2.read()
-            except Exception:
-                pass
+    except Exception:
+        pass
 
 
 class handler(BaseHTTPRequestHandler):
-    def _send_json(self, status: int, obj: dict) -> None:
-        body = json.dumps(obj).encode("utf-8")
+    def _reply(self, status: int, body: dict):
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(data)
 
     def do_GET(self):
-        self._send_json(200, {"status": "ok"})
+        return self._reply(200, {"ok": True, "service": "farmx-webhook"})
 
     def do_POST(self):
-        if self.path != "/farmx-webhook":
-            self._send_json(404, {"ok": False, "error": "not_found"})
-            return
+        if FARMX_WEBHOOK_AUTH:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth != FARMX_WEBHOOK_AUTH:
+                return self._reply(401, {"ok": False, "error": "unauthorized"})
 
-        if WEBHOOK_SECRET:
-            auth = self.headers.get("Authorization", "")
-            if auth != f"Bearer {WEBHOOK_SECRET}":
-                self._send_json(401, {"ok": False, "error": "unauthorized"})
-                return
-
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
-            data = json.loads(raw.decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8"))
         except Exception:
-            data = {}
+            return self._reply(400, {"ok": False, "error": "invalid json"})
 
-        number = str(data.get("number") or "")
-        sender = str(data.get("sender") or "FarmX")
-        text = str(data.get("text") or data.get("message") or "")
-        code = extract_code(data.get("code"), text)
-        digits_len = len(re.sub(r"\D", "", code)) if code else 0
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        number = normalize_phone(
+            data.get("number") or data.get("destination_number") or data.get("phone") or ""
+        )
+        sender = str(data.get("sender") or data.get("service") or "Facebook").strip()
+        text = str(data.get("text") or data.get("message") or "").strip()
+        code = str(data.get("code") or data.get("verification_code") or "").strip()
+        msg_id = str(data.get("message_id") or "").strip()
 
-        masked_num = mask_phone_first3_last1(number)
-        now_str = now_cairo_str()
-        code_display = code if code else "-"
-        code_type = f"{digits_len}-Digit" if digits_len else "SMS"
+        if not code and text:
+            m = re.search(r"\b(\d{4,8})\b", text)
+            code = m.group(1) if m else ""
 
+        if not number or not code:
+            return self._reply(400, {"ok": False, "error": "missing number or code"})
+
+        if msg_id and UPSTASH_REDIS_REST_URL:
+            is_new = redis_cmd(["SET", f"fx:msg:{msg_id}", "1", "NX", "EX", 172800])
+            if is_new is None:
+                return self._reply(200, {"ok": True, "duplicate": True})
+
+        owner_id = redis_cmd(["GET", f"fb02:assigned:{number}"]) if UPSTASH_REDIS_REST_URL else None
         card = (
             "✨ <b>OTP Received</b> ✨\n"
-            f"⏰ <b>Time:</b> <code>{now_str}</code>\n"
-            f"📞 <b>Number:</b> <code>{html.escape(masked_num)}</code>\n"
+            f"📞 <b>Number:</b> <code>{html.escape(number)}</code>\n"
             f"⚙️ <b>Service:</b> <b>{html.escape(sender)}</b>\n"
-            f"📌 <b>Code Type:</b> <b>{code_type}</b>\n"
-            f"🗣️ <b>Language:</b> <b>English</b>\n"
-            f"🔑 <b>OTP Code:</b> <code>{html.escape(code_display)}</code>\n"
-            f"<blockquote>{html.escape(clean_preview(text))}</blockquote>"
+            f"🔑 <b>OTP Code:</b> <code>{html.escape(code)}</code>\n"
+            f"<blockquote>{html.escape(text[:180])}</blockquote>"
         )
 
-        if BOT_TOKEN and CHANNEL_CHAT_ID:
-            post_telegram(
-                "sendMessage",
-                {
-                    "chat_id": CHANNEL_CHAT_ID,
-                    "text": card,
-                    "parse_mode": "HTML",
-                    "reply_markup": channel_otp_keyboard(code),
-                },
-            )
+        if owner_id:
+            redis_cmd(["INCRBYFLOAT", f"bal:{owner_id}", OTP_REWARD])
+            redis_cmd(["INCR", f"otp_cnt:{owner_id}"])
+            send_tg(str(owner_id), card, code)
+        elif ADMIN_CHAT_ID:
+            send_tg(ADMIN_CHAT_ID, card, code)
 
-        self._send_json(200, {"ok": True})
+        return self._reply(200, {"ok": True})
